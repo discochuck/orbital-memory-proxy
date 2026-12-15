@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "orbital-memory-proxy"
 version = "0.1.0"
-description = "Zero-dependency adaptive Orbital Memory & Recall OpenAI-compatible proxy inspired by Semantic Gravity Fields (arXiv:2612.17084)"
+description = "Throw huge docs & marathon chats at your local LLM without blowing up VRAM — zero-dependency adaptive SQLite Orbital Memory OpenAI proxy (inspired by Curtis Siemens, arXiv:2612.17084)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

@@ -1,5 +1,7 @@
 # orbital-memory-proxy
 
+**Throw huge documents and marathon chats at your local LLM without blowing up VRAM or waiting a minute for every reply.**
+
 A zero-dependency, adaptive **Orbital Memory & Recall** proxy for any OpenAI-compatible LLM server (`llama.cpp`, `vLLM`, `SGLang`, `Strata`, `TensorFold`, `Ollama`, `LM Studio`, `TabbyAPI`, etc.).
 
 > **Credit & Paper Attribution**
@@ -8,6 +10,23 @@ A zero-dependency, adaptive **Orbital Memory & Recall** proxy for any OpenAI-com
 > ***Fixed Memory, Long Context: Semantic Gravity Fields for Unmodified Language Models*** — **[arXiv:2612.17084](https://arxiv.org/abs/2612.17084)** (Dec 2026).
 >
 > This repository implements an independent, zero-GPU **Tier-2 Orbital Memory & Recall** layer (§3.3–§3.5 of the paper) as a drop-in OpenAI-compatible HTTP/SSE proxy — motivated by our clean-room ablation showing that plain-text Tier-2 Orbital Recall matched or outperformed KV-cache rehydration while requiring zero engine modifications and freeing gigabytes of GPU KV-cache VRAM.
+
+---
+
+## What This Does (In Plain Terms)
+
+If you run local models on an **8 GB, 12 GB, or 16 GB GPU**, turning up the context window to `64K–128K`:
+- Eats **1.5–4+ GB of VRAM** just for KV cache (forcing a smaller quant or spilling layers onto slow system RAM).
+- Makes **time-to-first-token crawl** whenever you paste a big log file, codebase, or long chat history.
+
+`orbital-memory-proxy` sits quietly between your chat/coding app and whatever local server you already run — **pure Python stdlib, zero pip installs, zero embedding model, zero VRAM**:
+
+- **Gets out of the way on normal chats:** While your conversation fits comfortably inside your model's native window, it passes everything straight through untouched so your server's KV prefix cache stays warm and fast.
+- **Handles giant pastes & marathon sessions on disk:** When you paste a huge file or a chat approaches your backend's context limit, it indexes the important facts, code, configs, and details into a tiny local SQLite database on CPU (in milliseconds) and sends only the relevant snippets + recent turns to the GPU.
+- **Tracks what changed over time:** If a price, config setting, password, or variable changes 30 turns later, it marks the old record as `SUPERSEDED` and highlights the `UPDATED` value — while still letting you ask what the *original* value was.
+- **Protects small-context backends (including coding agents):** Checks your server's real context limit, accounts for `tools` JSON schemas and output reserve, never splits `tool_call` / `tool` message pairs, and prevents oversized turns from crashing a smaller `16K` local engine.
+- **Lets you reclaim VRAM for bigger/faster models:** Because the proxy handles huge history on disk, you can shrink your backend `--ctx` from `128K` down to `16K–32K` and put those freed gigabytes toward keeping more layers/experts on your GPU or running a higher quant.
+- **Drop-in A/B toggle:** Use `orbital/<model>` for adaptive Orbital Memory or `direct/<model>` for raw pass-through whenever you want to compare (or for holistic whole-document tasks like critiquing a novel's writing style).
 
 ---
 
