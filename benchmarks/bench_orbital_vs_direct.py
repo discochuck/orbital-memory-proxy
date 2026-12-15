@@ -20,6 +20,7 @@ import random
 import subprocess
 import time
 from typing import Any, Dict, List, Tuple
+import urllib.error
 import urllib.request
 
 
@@ -87,14 +88,24 @@ def query_gpu_vram_mb() -> int:
         return 0
 
 
-def reset_orbital_session(proxy_url: str, session_id: str) -> None:
+def reset_orbital_session(proxy_url: str, session_id: str, admin_token: str = "") -> None:
+    headers = {"Content-Type": "application/json"}
+    if admin_token:
+        headers["X-Orbital-Admin-Token"] = admin_token
     req = urllib.request.Request(
         f"{proxy_url.rstrip('/')}/v1/orbital/reset",
         data=json.dumps({"session": session_id}).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise RuntimeError(
+                "Proxy rejected /v1/orbital/reset (pass --admin-token or start proxy with --admin-token)"
+            ) from exc
+        raise
 
 
 def call_chat(
@@ -448,6 +459,7 @@ def main() -> None:
     parser.add_argument("--lengths", default="16K,32K,64K,128K", help="Comma-separated long-doc lengths (e.g. 16K,32K)")
     parser.add_argument("--suites", default="long_doc,multiturn,code_incident", help="Suites to run")
     parser.add_argument("--orbital-mode", default="on", choices=("on", "force"), help="Orbital header mode for orbital arm")
+    parser.add_argument("--admin-token", default="", help="Optional X-Orbital-Admin-Token for /v1/orbital/reset")
     parser.add_argument("--out-json", default="orbital-vs-direct-results.json", help="Output JSON report path")
     parser.add_argument("--fresh", action="store_true", help="Ignore existing results file")
     args = parser.parse_args()
@@ -483,7 +495,7 @@ def main() -> None:
                 for t in tasks:
                     sid = f"bench-{label}-{t['task']}"
                     if arm == "orbital":
-                        reset_orbital_session(args.proxy_url, sid)
+                        reset_orbital_session(args.proxy_url, sid, admin_token=args.admin_token)
                     msgs = [
                         {"role": "system", "content": "You are a precise assistant. Answer concisely with only the requested value(s)."},
                         {"role": "user", "content": t["prompt"]},
@@ -493,7 +505,7 @@ def main() -> None:
                     arm_tasks.append({"task": t["task"], "score": sc, "expected": t["expected"], "prompt_chars": len(t["prompt"]), **res})
                     print(f"  [{label:4s}] {arm:7s} | {t['task']:15s} | score={sc:5.1f}% | wall={res['wall_s']:6.2f}s | comp={res.get('compression_ratio',1.0):5.1f}x")
                     if arm == "orbital":
-                        reset_orbital_session(args.proxy_url, sid)
+                        reset_orbital_session(args.proxy_url, sid, admin_token=args.admin_token)
                 results["long_doc"][label][arm] = {"summary": summarize_rows(arm_tasks), "tasks": arm_tasks}
                 out_path.write_text(json.dumps(results, indent=2))
 
@@ -503,7 +515,7 @@ def main() -> None:
         for arm in ("direct", "orbital"):
             sid = f"bench-mt-{arm}"
             if arm == "orbital":
-                reset_orbital_session(args.proxy_url, sid)
+                reset_orbital_session(args.proxy_url, sid, admin_token=args.admin_token)
             rows = []
             for idx, q in enumerate(questions):
                 res = call_chat(args.proxy_url, args.model, arm, base_msgs + [{"role": "user", "content": q["q"]}], sid, orbital_mode=args.orbital_mode, max_tokens=768)
@@ -511,7 +523,7 @@ def main() -> None:
                 rows.append({"type": q["type"], "question": q["q"], "expected": q["expected"], "score": sc, **res})
                 print(f"  [MT] {arm:7s} | {q['type']:7s} | Q{idx+1} | score={sc:5.1f}% | wall={res['wall_s']:5.2f}s | active={res.get('orbital_active')}")
             if arm == "orbital":
-                reset_orbital_session(args.proxy_url, sid)
+                reset_orbital_session(args.proxy_url, sid, admin_token=args.admin_token)
             results["multiturn"][arm] = {"summary": summarize_rows(rows), "questions": rows}
             out_path.write_text(json.dumps(results, indent=2))
 
@@ -521,7 +533,7 @@ def main() -> None:
         for arm in ("direct", "orbital"):
             sid = f"bench-code-{arm}"
             if arm == "orbital":
-                reset_orbital_session(args.proxy_url, sid)
+                reset_orbital_session(args.proxy_url, sid, admin_token=args.admin_token)
             rows = []
             for idx, q in enumerate(questions):
                 msgs = [
@@ -533,7 +545,7 @@ def main() -> None:
                 rows.append({"type": q["type"], "question": q["q"], "expected": q["expected"], "score": sc, **res})
                 print(f"  [CODE] {arm:7s} | {q['type']:13s} | Q{idx+1} | score={sc:5.1f}% | wall={res['wall_s']:5.2f}s | comp={res.get('compression_ratio',1.0):4.1f}x")
             if arm == "orbital":
-                reset_orbital_session(args.proxy_url, sid)
+                reset_orbital_session(args.proxy_url, sid, admin_token=args.admin_token)
             results["code_incident"][arm] = {"summary": summarize_rows(rows), "questions": rows}
             out_path.write_text(json.dumps(results, indent=2))
 

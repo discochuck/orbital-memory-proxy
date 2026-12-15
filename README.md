@@ -48,9 +48,9 @@ In our clean-room 5-arm PyTorch ablation of [arXiv:2612.17084](https://arxiv.org
 
 ---
 
-## Live Proxy Results (Qwen4-35B-A3B on RTX 3060 12 GB)
+## Live Proxy Results (Targeted Lookup Benchmarks, Qwen4-35B-A3B on RTX 3060 12 GB)
 
-Head-to-head comparison via `benchmarks/bench_orbital_vs_direct.py` (Direct pass-through vs. Orbital Memory):
+Head-to-head comparison via `benchmarks/bench_orbital_vs_direct.py` (Direct pass-through vs. Orbital Memory). **Scope note:** These benchmarks measure **targeted factual, multi-hop, word-frequency, and code/log lookup** inside bulky inputs — they do **not** claim equivalence to native full-context attention on tasks requiring holistic whole-document comprehension, literary critique, or global synthesis.
 
 | Workload | Accuracy (Direct / Orbital) | Direct Wall Time | Orbital Wall Time | Tokens Sent (Direct → Orbital) | Notes |
 |---|---:|---:|---:|---:|---|
@@ -75,6 +75,7 @@ That last row motivated **adaptive native-context gating** in this release: mult
 - **Hard backend token-budget enforcement:** Accounts for `tools` JSON schemas and `max_tokens` output reserve, progressively evicting older intact `assistant(tool_calls)` + `tool` groups so prompts never overflow smaller backend context windows (e.g., 16K).
 - **Honest `/v1/models` reporting:** Auto-detects upstream context windows (via `/v1/models` metadata or `llama-server` `/props`) and reports the real native `context_window` alongside `"orbital_memory": true`.
 - **Full SSE streaming & A/B bypass:** Stream chunks line-by-line with zero buffering delay, and bypass anytime with `direct/<model>` or `X-Orbital-Mode: off`.
+- **Session isolation & fail-closed admin auth:** Full-content document/session hashing, turn-prefix fingerprint checks (prevents cross-chat collisions on identical greetings or edited/branched chats), per-caller auth namespacing, fail-closed `/v1/orbital/*` admin routes (`--admin-token`), optional `--api-key`, and no wildcard CORS on admin endpoints.
 
 ---
 
@@ -97,19 +98,24 @@ pip install -e .
 orbital-memory-proxy --upstream llama=http://127.0.0.1:8080 --port 18094
 ```
 
-### Multiple Upstreams & Environment Variables
+### Security & Shared-Host Configuration
+
+- **Admin routes fail closed by default:** `/v1/orbital/sessions`, `/v1/orbital/inspect`, and `/v1/orbital/reset` return `403` unless `--admin-token` / `ORBITAL_ADMIN_TOKEN` is set (or `--allow-unauthenticated-admin` is explicitly passed on a loopback host). Admin routes never emit CORS headers.
+- **Session isolation:** Implicit sessions hash full system + early conversation turns and verify turn-prefix fingerprints on every request — unrelated chats with identical greetings (`"hi"`) or edited/branched chats automatically isolate into separate SQLite stores rather than bleeding memory. Single-document ephemeral stores hash the full document content.
+- **Multi-caller auth & namespacing:** Pass `--api-key key1,key2` (`ORBITAL_API_KEY`) to require Bearer / `X-API-Key` auth on `/v1/chat/completions` and `/v1/models`. Each distinct key (or incoming `Authorization` / `X-Orbital-Namespace` header) gets its own cryptographic session namespace, isolating even identical explicit `X-Orbital-Session` names across callers.
 
 ```bash
 orbital-memory-proxy \
   --upstream primary=http://127.0.0.1:8080 \
-  --upstream fallback=http://127.0.0.1:8000 \
+  --admin-token "$ORBITAL_ADMIN_TOKEN" \
+  --api-key "$ORBITAL_API_KEY" \
   --backend-context 16384 \
   --output-reserve 1024 \
   --adaptive-ratio 0.65 \
   --single-doc-trigger-tokens 4096
 ```
 
-All flags also have `ORBITAL_*` environment equivalents (`ORBITAL_HOST`, `ORBITAL_PORT`, `ORBITAL_UPSTREAM`, `ORBITAL_UPSTREAMS`, `ORBITAL_DATA_DIR`, `ORBITAL_BACKEND_CONTEXT`, `ORBITAL_FALLBACK_CONTEXT`, `ORBITAL_OUTPUT_RESERVE`, `ORBITAL_ADAPTIVE_RATIO`, `ORBITAL_SINGLE_DOC_TRIGGER_TOKENS`, `ORBITAL_MAX_RECALL`, `ORBITAL_MAX_RECALL_CHARS`, `ORBITAL_KEEP_RECENT`, `ORBITAL_PREFER_SUFFIX`).
+All flags also have `ORBITAL_*` environment equivalents (`ORBITAL_HOST`, `ORBITAL_PORT`, `ORBITAL_UPSTREAM`, `ORBITAL_UPSTREAMS`, `ORBITAL_DATA_DIR`, `ORBITAL_BACKEND_CONTEXT`, `ORBITAL_FALLBACK_CONTEXT`, `ORBITAL_OUTPUT_RESERVE`, `ORBITAL_ADAPTIVE_RATIO`, `ORBITAL_SINGLE_DOC_TRIGGER_TOKENS`, `ORBITAL_MAX_RECALL`, `ORBITAL_MAX_RECALL_CHARS`, `ORBITAL_KEEP_RECENT`, `ORBITAL_PREFER_SUFFIX`, `ORBITAL_ADMIN_TOKEN`, `ORBITAL_ALLOW_UNAUTH_ADMIN`, `ORBITAL_API_KEY`, `ORBITAL_CORS_ORIGIN`).
 
 ---
 
@@ -131,11 +137,11 @@ Inline JSON overrides are also supported via `"orbital": {"mode": "force", "sess
 ### Inspection & Telemetry Endpoints
 
 - `GET /health` — Upstream reachability and discovered model count
-- `GET /status` — Live compression telemetry, config, upstream health, and active SQLite sessions
+- `GET /status` — Live compression telemetry and config (includes full `sessions` list only when authenticated with `X-Orbital-Admin-Token`)
 - `GET /v1/models` — Discovered models (`<id>`, `orbital/<id>`, `direct/<id>`) with honest native `context_window`
-- `GET /v1/orbital/sessions` — List SQLite sessions and disk/RAM footprint
-- `GET /v1/orbital/inspect?session=<id>&q=<query>` — Inspect stored records or dry-run retrieval
-- `POST /v1/orbital/reset` — Clear a session (`{"session": "<id>"}`) or all sessions (`{"all": true}`)
+- `GET /v1/orbital/sessions` *(admin token required)* — List SQLite sessions and disk/RAM footprint
+- `GET /v1/orbital/inspect?session=<id>&q=<query>` *(admin token required)* — Inspect stored records or dry-run retrieval
+- `POST /v1/orbital/reset` *(admin token required)* — Clear a session (`{"session": "<id>"}`) or all sessions (`{"all": true}`)
 
 Every `/v1/chat/completions` response includes diagnostic headers (`X-Orbital-Active`, `X-Orbital-Reason`, `X-Orbital-Compression`, `X-Orbital-Est-Orig-Tokens`, `X-Orbital-Est-Sent-Tokens`, `X-Orbital-Backend-Context`, `X-Orbital-Budget-Enforced`, `X-Orbital-Proxy-Ms`, `X-Orbital-Recalled`).
 

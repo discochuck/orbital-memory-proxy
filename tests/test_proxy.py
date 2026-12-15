@@ -127,6 +127,7 @@ def proxy_env(tmp_path: Path):
         upstreams=[UpstreamSpec("mock", up_url)],
         data_dir=tmp_path / "data",
         cfg=cfg,
+        admin_token="test-admin-secret",
         quiet=True,
     )
     proxy_srv = OrbitalProxyServer(("127.0.0.1", 0), app)
@@ -231,12 +232,22 @@ def test_adaptive_passthrough_single_doc_bypass_inspect_reset_and_sse(proxy_env)
     assert "ERR_PG_POOL_9042" in sent_msg
     assert len(sent_msg) < len(huge_doc) / 4
 
-    # 3. Inspect & reset endpoints work on the stored session
-    code, inspected = _get_json(f"{proxy_url}/v1/orbital/inspect?session=incident-1&q=checkout-api")
-    assert code == 200
+    # 3. Inspect & reset endpoints work with valid admin token on the stored session
+    admin_hdrs = {"X-Orbital-Admin-Token": "test-admin-secret"}
+    req_inspect = urllib.request.Request(
+        f"{proxy_url}/v1/orbital/inspect?session=incident-1&q=checkout-api",
+        headers=admin_hdrs,
+    )
+    with urllib.request.urlopen(req_inspect, timeout=5) as r:
+        assert r.status == 200
+        inspected = json.loads(r.read().decode("utf-8"))
     assert any("ERR_PG_POOL_9042" in r["text"] for r in inspected["records"])
 
-    code, _, reset_res = _post_json(f"{proxy_url}/v1/orbital/reset", {"session": "incident-1"})
+    code, _, reset_res = _post_json(
+        f"{proxy_url}/v1/orbital/reset",
+        {"session": "incident-1"},
+        headers=admin_hdrs,
+    )
     assert code == 200
     assert reset_res["reset"] == "incident-1"
 

@@ -420,6 +420,7 @@ class OrbitalMemoryStore:
         self.hot_cache: Dict[int, OrbitalRecord] = {}
         self.seen_text_hashes: Set[bytes] = set()
         self.ingested_turn_keys: Set[str] = set()
+        self.turn_fingerprints: Dict[int, str] = {}
 
         # Online corpus-adaptive statistical surprisal model
         self.ic_counts: Counter[str] = Counter({w: 25 for w in COMMON_PRIOR})
@@ -469,8 +470,35 @@ class OrbitalMemoryStore:
         meta_rows = dict(self.conn.execute("SELECT k, v FROM meta").fetchall())
         if "ingested_turn_keys" in meta_rows:
             self.ingested_turn_keys = set(json.loads(meta_rows["ingested_turn_keys"]))
+        if "turn_fingerprints" in meta_rows:
+            raw_fps = json.loads(meta_rows["turn_fingerprints"])
+            self.turn_fingerprints = {int(k): str(v) for k, v in raw_fps.items()}
         if "word_freq" in meta_rows:
             self.word_freq = Counter(json.loads(meta_rows["word_freq"]))
+
+    def matches_turn_prefix(self, convo_fingerprints: Sequence[str]) -> bool:
+        """Return True iff every previously recorded turn in this store matches the incoming conversation."""
+        with self.lock:
+            if not self.turn_fingerprints:
+                return True
+            n_in = len(convo_fingerprints)
+            for tidx, stored_fp in self.turn_fingerprints.items():
+                if tidx < 0 or tidx >= n_in:
+                    return False
+                if convo_fingerprints[tidx] != stored_fp:
+                    return False
+            return True
+
+    def record_turn_fingerprint(self, turn_idx: int, fingerprint: str) -> None:
+        with self.lock:
+            if self.turn_fingerprints.get(turn_idx) == fingerprint:
+                return
+            self.turn_fingerprints[turn_idx] = fingerprint
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+                ("turn_fingerprints", json.dumps({str(k): v for k, v in self.turn_fingerprints.items()})),
+            )
+            self.conn.commit()
 
     def close(self) -> None:
         with self.lock:
@@ -491,6 +519,7 @@ class OrbitalMemoryStore:
             self.hot_cache.clear()
             self.seen_text_hashes.clear()
             self.ingested_turn_keys.clear()
+            self.turn_fingerprints.clear()
             self.ic_counts = Counter({w: 25 for w in COMMON_PRIOR})
             self.ic_total = 25 * len(COMMON_PRIOR)
             self.word_freq.clear()
@@ -1184,12 +1213,24 @@ class OrbitalSessionManager:
             self._stores.clear()
 
     def _safe_id(self, session_id: str) -> str:
-        if re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", session_id):
+        if (
+            re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", session_id)
+            and not session_id.startswith(".")
+            and ".." not in session_id
+        ):
             return session_id
         return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
 
-    def get_store(self, session_id: str) -> OrbitalMemoryStore:
-        sid = self._safe_id(session_id)
+    def _apply_namespace(self, session_id: str, namespace: Optional[str]) -> str:
+        safe = self._safe_id(session_id)
+        if not namespace:
+            return safe
+        ns_hash = hashlib.sha256(namespace.encode("utf-8")).hexdigest()[:12]
+        scoped = f"ns-{ns_hash}-{safe}"
+        return scoped if len(scoped) <= 64 else f"ns-{ns_hash}-{hashlib.sha256(scoped.encode('utf-8')).hexdigest()[:24]}"
+
+    def get_store(self, session_id: str, namespace: Optional[str] = None) -> OrbitalMemoryStore:
+        sid = self._apply_namespace(session_id, namespace)
         with self._lock:
             if sid in self._stores:
                 store = self._stores[sid]
@@ -1204,24 +1245,48 @@ class OrbitalSessionManager:
             self._stores[sid] = store
             return store
 
-    def derive_session_id(self, messages: List[Dict[str, Any]], explicit_id: Optional[str] = None) -> str:
+    def derive_session_id(
+        self,
+        messages: List[Dict[str, Any]],
+        explicit_id: Optional[str] = None,
+        namespace: Optional[str] = None,
+    ) -> str:
         if explicit_id:
-            return self._safe_id(explicit_id)
-        sys_txt = ""
-        first_user = ""
+            return self._apply_namespace(explicit_id, namespace)
+        hasher = hashlib.sha256()
+        if namespace:
+            hasher.update(b"ns:")
+            hasher.update(namespace.encode("utf-8", "ignore"))
+            hasher.update(b"\x00")
+        user_seen = 0
+        asst_seen = 0
         for m in messages:
-            role = m.get("role", "")
-            txt = extract_text_from_content(m.get("content", ""))
-            if role == "system" and not sys_txt:
-                sys_txt = txt[:400]
-            elif role == "user" and not first_user:
-                first_user = txt[:400]
-            if sys_txt and first_user:
+            role = str(m.get("role", ""))
+            txt = message_ingest_text(m)
+            if role == "system" and user_seen == 0 and asst_seen == 0:
+                hasher.update(b"sys:")
+                hasher.update(txt.encode("utf-8", "ignore"))
+                hasher.update(b"\x00")
+            elif role == "user" and user_seen < 3:
+                hasher.update(f"u{user_seen}:".encode("ascii"))
+                hasher.update(txt.encode("utf-8", "ignore"))
+                hasher.update(b"\x00")
+                user_seen += 1
+            elif role == "assistant" and asst_seen < 2:
+                hasher.update(f"a{asst_seen}:".encode("ascii"))
+                hasher.update(txt.encode("utf-8", "ignore"))
+                hasher.update(b"\x00")
+                asst_seen += 1
+            if user_seen >= 3 and asst_seen >= 2:
                 break
-        h = hashlib.sha256(f"{sys_txt}\n---\n{first_user}".encode("utf-8")).hexdigest()[:20]
-        return f"sess-{h}"
+        return self._apply_namespace(f"sess-{hasher.hexdigest()[:24]}", namespace)
 
-    def reset_session(self, session_id: Optional[str] = None, reset_all: bool = False) -> Dict[str, Any]:
+    def reset_session(
+        self,
+        session_id: Optional[str] = None,
+        reset_all: bool = False,
+        namespace: Optional[str] = None,
+    ) -> Dict[str, Any]:
         with self._lock:
             if reset_all:
                 count = 0
@@ -1234,7 +1299,7 @@ class OrbitalSessionManager:
                 return {"reset": "all", "files_removed": count}
             if not session_id:
                 return {"reset": "none"}
-            sid = self._safe_id(session_id)
+            sid = self._apply_namespace(session_id, namespace)
             if sid in self._stores:
                 self._stores[sid].clear()
                 return {"reset": sid, "cleared_open": True}
@@ -1326,6 +1391,7 @@ class OrbitalSessionManager:
         tools: Optional[List[Dict[str, Any]]] = None,
         backend_context_tokens: Optional[int] = None,
         requested_max_tokens: Optional[int] = None,
+        namespace: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Adaptively compress long documents or conversations approaching backend context limits."""
         t0 = time.perf_counter()
@@ -1389,12 +1455,12 @@ class OrbitalSessionManager:
                 "proxy_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 
-        sid = self.derive_session_id(messages, explicit_id=session_id)
+        sid = self.derive_session_id(messages, explicit_id=session_id, namespace=namespace)
         is_single_doc = is_single_doc_candidate and (has_huge_single_doc or force)
         if is_single_doc and not session_id:
             doc_txt = max((extract_text_from_content(m.get("content", "")) for m in convo_msgs), key=len, default="")
-            doc_hash = hashlib.sha256(doc_txt[:4096].encode("utf-8") + str(len(doc_txt)).encode()).hexdigest()[:20]
-            sid = f"doc-{doc_hash}"
+            doc_hash = hashlib.sha256(doc_txt.encode("utf-8", "ignore")).hexdigest()[:24]
+            sid = self._apply_namespace(f"doc-{doc_hash}", namespace)
 
         store = self.get_store(sid)
 
@@ -1428,7 +1494,7 @@ class OrbitalSessionManager:
                         content, anchor_chars=anchor_c, tail_chars=tail_c
                     )
                     query = q_hint if idx == len(convo_msgs) - 1 else (latest_user_txt or q_hint)
-                    tkey = f"doc:{idx}:{hashlib.blake2b(middle[:4096].encode('utf-8', 'ignore') + str(len(middle)).encode(), digest_size=8).hexdigest()}"
+                    tkey = f"doc:{idx}:{hashlib.blake2b(middle.encode('utf-8', 'ignore'), digest_size=12).hexdigest()}"
                     is_freq_q = bool(FREQ_Q_RE.search(query))
 
                     recall_char_cap = min(
@@ -1548,6 +1614,30 @@ class OrbitalSessionManager:
         recent_msgs = [m for grp in recent_groups for m in grp]
         split_idx = len(older_msgs)
 
+        # Compute full turn fingerprints for branch/collision isolation on implicit sessions
+        convo_fps: List[str] = []
+        for m in convo_msgs:
+            role = str(m.get("role", "user"))
+            txt = message_ingest_text(m) if is_agentic else extract_text_from_content(m.get("content", ""))
+            fp = hashlib.blake2b(f"{role}:{txt}".encode("utf-8", "ignore"), digest_size=12).hexdigest()
+            convo_fps.append(fp)
+
+        if not session_id and not store.matches_turn_prefix(convo_fps):
+            # Conversation branched, edited an earlier turn, or shared an identical short greeting
+            # with a different chat: fork to a cleanly isolated store hashed over the full prefix.
+            bhash = hashlib.sha256()
+            if namespace:
+                bhash.update(namespace.encode("utf-8", "ignore"))
+                bhash.update(b"\x00")
+            for sm in sys_msgs:
+                bhash.update(extract_text_from_content(sm.get("content", "")).encode("utf-8", "ignore"))
+                bhash.update(b"\x00")
+            for fp in convo_fps[: max(split_idx, 1)]:
+                bhash.update(fp.encode("ascii"))
+                bhash.update(b"\x00")
+            sid = self._apply_namespace(f"branch-{bhash.hexdigest()[:24]}", namespace)
+            store = self.get_store(sid)
+
         def _ingest_messages(msgs_to_ingest: Sequence[Dict[str, Any]], start_tidx: int) -> int:
             added = 0
             for offset, msg in enumerate(msgs_to_ingest):
@@ -1556,9 +1646,11 @@ class OrbitalSessionManager:
                 if not txt.strip():
                     continue
                 role = msg.get("role", "user")
-                th = hashlib.blake2b(txt.encode("utf-8", "ignore"), digest_size=8).hexdigest()
+                th = hashlib.blake2b(txt.encode("utf-8", "ignore"), digest_size=12).hexdigest()
                 tkey = f"turn:{tidx}:{role}:{th}"
                 added += store.ingest_text(txt, turn_idx=tidx, role=role, turn_key=tkey)
+                if tidx < len(convo_fps):
+                    store.record_turn_fingerprint(tidx, convo_fps[tidx])
             return added
 
         records_ingested += _ingest_messages(older_msgs, 0)

@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hmac
 import http.client
 import http.server
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -83,6 +85,16 @@ def extract_model_context_window(meta: Dict[str, Any]) -> Optional[int]:
     return None
 
 
+def is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 def parse_upstream_connection(base_url: str) -> Tuple[str, str, int, str]:
     """Return (scheme, host, port, base_path)."""
     parsed = urllib.parse.urlparse(base_url)
@@ -106,7 +118,17 @@ class OrbitalProxyApp:
         catalog_ttl: float = 20.0,
         quiet: bool = False,
         port: int = 18094,
+        host: str = "127.0.0.1",
+        admin_token: Optional[str] = None,
+        allow_unauthenticated_admin: bool = False,
+        api_keys: Optional[Sequence[str]] = None,
+        cors_origin: Optional[str] = None,
     ):
+        if allow_unauthenticated_admin and not is_loopback_host(host):
+            raise ValueError(
+                f"--allow-unauthenticated-admin is only permitted on loopback hosts, not '{host}'. "
+                "Configure --admin-token / ORBITAL_ADMIN_TOKEN instead."
+            )
         self.upstreams = list(upstreams) if upstreams else [UpstreamSpec("default", "http://127.0.0.1:8080")]
         self.data_dir = Path(data_dir)
         self.cfg = cfg or OrbitalConfig()
@@ -116,7 +138,12 @@ class OrbitalProxyApp:
         self.prefer_orbital_suffix = prefer_orbital_suffix
         self.catalog_ttl = catalog_ttl
         self.quiet = quiet
+        self.host = host
         self.port = port
+        self.admin_token = admin_token.strip() if admin_token and admin_token.strip() else None
+        self.allow_unauthenticated_admin = bool(allow_unauthenticated_admin)
+        self.api_keys: Tuple[str, ...] = tuple(k.strip() for k in (api_keys or ()) if k and k.strip())
+        self.cors_origin = cors_origin.strip() if cors_origin and cors_origin.strip() else None
 
         self.sessions = OrbitalSessionManager(self.data_dir, self.cfg)
 
@@ -259,7 +286,7 @@ class OrbitalProxyApp:
             self._stats["total_sent_chars"] += int(orbital_meta.get("sent_chars", 0))
             self._stats["total_proxy_ms"] += float(orbital_meta.get("proxy_ms", 0.0))
 
-    def get_status(self) -> Dict[str, Any]:
+    def get_status(self, include_sessions: bool = False) -> Dict[str, Any]:
         self.refresh_catalog(force=True)
         with self._stats_lock:
             st = dict(self._stats)
@@ -268,7 +295,8 @@ class OrbitalProxyApp:
             if st["total_sent_chars"] > 0
             else 1.0
         )
-        return {
+        sessions = self.sessions.list_sessions()
+        payload: Dict[str, Any] = {
             "status": "ok",
             "uptime_s": round(time.time() - st["started_at"], 1),
             "config": {
@@ -281,14 +309,22 @@ class OrbitalProxyApp:
                 "max_recall_chars": self.cfg.max_recall_chars,
                 "keep_recent_messages": self.cfg.keep_recent_messages,
                 "prefer_orbital_suffix": self.prefer_orbital_suffix,
+                "admin_endpoints_enabled": bool(self.admin_token or self.allow_unauthenticated_admin),
+                "api_key_required": bool(self.api_keys),
             },
             "telemetry": {
                 **st,
                 "overall_compression_ratio": ratio,
             },
-            "upstreams": dict(self._upstream_health),
-            "sessions": self.sessions.list_sessions(),
+            "upstreams": {
+                name: {"ok": info.get("ok", False), "models": info.get("models", 0)}
+                for name, info in self._upstream_health.items()
+            },
+            "sessions_count": len(sessions),
         }
+        if include_sessions:
+            payload["sessions"] = sessions
+        return payload
 
     def list_models_response(self) -> Dict[str, Any]:
         catalog = self.refresh_catalog(force=True)
@@ -350,12 +386,68 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
             sys.stdout.write(f"[{ts}] {self.address_string()} {fmt % args}\n")
             sys.stdout.flush()
 
-        def _send_json(self, code: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        def _extract_bearer(self) -> Optional[str]:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip() or None
+            return None
+
+        def _check_admin_auth(self) -> Tuple[bool, Optional[Tuple[int, str]]]:
+            if app.admin_token:
+                supplied = (self.headers.get("X-Orbital-Admin-Token") or "").strip() or (self._extract_bearer() or "")
+                if supplied and hmac.compare_digest(supplied, app.admin_token):
+                    return True, None
+                return False, (401, "Unauthorized: valid X-Orbital-Admin-Token required")
+            if app.allow_unauthenticated_admin:
+                return True, None
+            return False, (
+                403,
+                "Admin endpoints disabled by default; set --admin-token / ORBITAL_ADMIN_TOKEN "
+                "(or --allow-unauthenticated-admin on loopback) to enable.",
+            )
+
+        def _check_api_auth(self) -> Tuple[bool, Optional[str]]:
+            """Check optional --api-key auth and return (authorized, caller_namespace)."""
+            bearer = self._extract_bearer()
+            x_api_key = (self.headers.get("X-API-Key") or "").strip() or None
+            explicit_ns = (self.headers.get("X-Orbital-Namespace") or "").strip() or None
+
+            if app.api_keys:
+                candidate = x_api_key or bearer or ""
+                matched_key: Optional[str] = None
+                for k in app.api_keys:
+                    if candidate and hmac.compare_digest(candidate, k):
+                        matched_key = k
+                        break
+                if matched_key is None:
+                    return False, None
+                ns = f"key:{matched_key}"
+                if explicit_ns:
+                    ns = f"{ns}:{explicit_ns}"
+                return True, ns
+
+            auth_raw = (self.headers.get("Authorization") or "").strip()
+            if auth_raw and explicit_ns:
+                return True, f"auth:{auth_raw}:ns:{explicit_ns}"
+            if auth_raw:
+                return True, f"auth:{auth_raw}"
+            if explicit_ns:
+                return True, f"ns:{explicit_ns}"
+            return True, None
+
+        def _send_json(
+            self,
+            code: int,
+            obj: Any,
+            extra_headers: Optional[Dict[str, str]] = None,
+            allow_cors: bool = True,
+        ) -> None:
             body = json.dumps(obj).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            if allow_cors and app.cors_origin:
+                self.send_header("Access-Control-Allow-Origin", app.cors_origin)
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, str(v))
@@ -372,10 +464,17 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                 return None
 
         def do_OPTIONS(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            is_admin_path = parsed.path.startswith("/v1/orbital/") or parsed.path == "/status"
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "*")
+            if not is_admin_path and app.cors_origin:
+                self.send_header("Access-Control-Allow-Origin", app.cors_origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, X-API-Key, X-Orbital-Mode, X-Orbital-Session, "
+                    "X-Orbital-Backend-Context, X-Orbital-Max-Recall, X-Orbital-Namespace",
+                )
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -390,28 +489,46 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                     "service": "orbital-memory-proxy",
                     "port": app.port,
                     "models_discovered": len(catalog),
-                    "upstreams": dict(app._upstream_health),
+                    "upstreams": {
+                        name: {"ok": info.get("ok", False), "models": info.get("models", 0)}
+                        for name, info in app._upstream_health.items()
+                    },
                 })
                 return
 
             if path == "/status":
-                self._send_json(200, app.get_status())
+                is_admin, _ = self._check_admin_auth()
+                self._send_json(200, app.get_status(include_sessions=is_admin), allow_cors=False)
                 return
 
             if path == "/v1/models":
+                ok, _ = self._check_api_auth()
+                if not ok:
+                    self._send_json(401, {"error": "Unauthorized: valid API key required"})
+                    return
                 self._send_json(200, app.list_models_response())
                 return
 
             if path == "/v1/orbital/sessions":
-                self._send_json(200, {"sessions": app.sessions.list_sessions()})
+                ok, err = self._check_admin_auth()
+                if not ok:
+                    code, msg = err  # type: ignore[misc]
+                    self._send_json(code, {"error": msg}, allow_cors=False)
+                    return
+                self._send_json(200, {"sessions": app.sessions.list_sessions()}, allow_cors=False)
                 return
 
             if path == "/v1/orbital/inspect":
+                ok, err = self._check_admin_auth()
+                if not ok:
+                    code, msg = err  # type: ignore[misc]
+                    self._send_json(code, {"error": msg}, allow_cors=False)
+                    return
                 qs = urllib.parse.parse_qs(parsed.query)
                 sid = (qs.get("session") or [""])[0]
                 q = (qs.get("q") or [""])[0]
                 if not sid:
-                    self._send_json(400, {"error": "Missing ?session=<id>"})
+                    self._send_json(400, {"error": "Missing ?session=<id>"}, allow_cors=False)
                     return
                 store = app.sessions.get_store(sid)
                 stats = store.storage_stats()
@@ -439,7 +556,7 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                         }
                         for r in recs
                     ],
-                })
+                }, allow_cors=False)
                 return
 
             self._send_json(404, {"error": f"Unknown endpoint: {path}"})
@@ -449,16 +566,26 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
             path = parsed.path
 
             if path == "/v1/orbital/reset":
+                ok, err = self._check_admin_auth()
+                if not ok:
+                    code, msg = err  # type: ignore[misc]
+                    self._send_json(code, {"error": msg}, allow_cors=False)
+                    return
                 body = self._read_json_body() or {}
                 res = app.sessions.reset_session(
                     session_id=body.get("session") or body.get("session_id"),
                     reset_all=bool(body.get("all", False)),
                 )
-                self._send_json(200, res)
+                self._send_json(200, res, allow_cors=False)
+                return
+
+            ok, caller_namespace = self._check_api_auth()
+            if not ok:
+                self._send_json(401, {"error": "Unauthorized: valid API key required"})
                 return
 
             if path == "/v1/chat/completions":
-                self._handle_chat_completions()
+                self._handle_chat_completions(caller_namespace=caller_namespace)
                 return
 
             self._handle_generic_post(path)
@@ -488,7 +615,7 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
             except (TypeError, ValueError):
                 return None
 
-        def _handle_chat_completions(self) -> None:
+        def _handle_chat_completions(self, caller_namespace: Optional[str] = None) -> None:
             body = self._read_json_body()
             if body is None:
                 self._send_json(400, {"error": "Invalid JSON body"})
@@ -549,6 +676,7 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                     tools=tools,
                     backend_context_tokens=backend_ctx,
                     requested_max_tokens=req_max_tokens,
+                    namespace=caller_namespace,
                 )
 
             orbital_meta["backend_model"] = up_model
@@ -618,9 +746,13 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                     "Content-Length": str(len(encoded)),
                     "Accept": "text/event-stream" if stream else "application/json",
                 }
-                auth_hdr = self.headers.get("Authorization")
-                if auth_hdr:
-                    fwd_headers["Authorization"] = auth_hdr
+                upstream_auth = self.headers.get("X-Upstream-Authorization")
+                if upstream_auth:
+                    fwd_headers["Authorization"] = upstream_auth
+                elif not app.api_keys:
+                    auth_hdr = self.headers.get("Authorization")
+                    if auth_hdr:
+                        fwd_headers["Authorization"] = auth_hdr
 
                 conn.request("POST", target_path, body=encoded, headers=fwd_headers)
                 resp = conn.getresponse()
@@ -631,7 +763,8 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                     self.send_header("Content-Type", resp.getheader("Content-Type", "text/event-stream"))
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
-                    self.send_header("Access-Control-Allow-Origin", "*")
+                    if app.cors_origin:
+                        self.send_header("Access-Control-Allow-Origin", app.cors_origin)
                     for k, v in extra.items():
                         self.send_header(k, v)
                     self.end_headers()
@@ -659,7 +792,8 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                 self.send_response(resp.status)
                 self.send_header("Content-Type", ct)
                 self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Access-Control-Allow-Origin", "*")
+                if app.cors_origin:
+                    self.send_header("Access-Control-Allow-Origin", app.cors_origin)
                 for k, v in extra.items():
                     self.send_header(k, v)
                 self.end_headers()
@@ -735,6 +869,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-recall-chars", type=int, default=int(os.environ.get("ORBITAL_MAX_RECALL_CHARS", "2600")))
     p.add_argument("--keep-recent", type=int, default=int(os.environ.get("ORBITAL_KEEP_RECENT", "6")))
     p.add_argument(
+        "--admin-token",
+        default=os.environ.get("ORBITAL_ADMIN_TOKEN", ""),
+        help="Secret token required for /v1/orbital/sessions, /inspect, /reset, and full /status",
+    )
+    p.add_argument(
+        "--allow-unauthenticated-admin",
+        action="store_true",
+        default=os.environ.get("ORBITAL_ALLOW_UNAUTH_ADMIN", "").lower() in ("1", "true", "yes"),
+        help="Loopback-only opt-in to enable /v1/orbital/* admin routes without --admin-token",
+    )
+    p.add_argument(
+        "--api-key",
+        default=os.environ.get("ORBITAL_API_KEY", ""),
+        help="Optional comma-separated API key(s) required for /v1/chat/completions and /v1/models (also namespaces sessions per key)",
+    )
+    p.add_argument(
+        "--cors-origin",
+        default=os.environ.get("ORBITAL_CORS_ORIGIN", ""),
+        help="Optional Access-Control-Allow-Origin header for /v1/* chat/model endpoints (never applied to admin endpoints)",
+    )
+    p.add_argument(
         "--prefer-orbital-suffix",
         action="store_true",
         default=os.environ.get("ORBITAL_PREFER_SUFFIX", "").lower() in ("1", "true", "yes"),
@@ -769,15 +924,24 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         max_recall_chars=args.max_recall_chars,
         keep_recent_messages=args.keep_recent,
     )
-    app = OrbitalProxyApp(
-        upstreams=upstreams,
-        data_dir=Path(args.data_dir),
-        cfg=cfg,
-        backend_context_override=args.backend_context or None,
-        prefer_orbital_suffix=args.prefer_orbital_suffix,
-        quiet=args.quiet,
-        port=args.port,
-    )
+    api_keys = [k.strip() for k in (args.api_key or "").split(",") if k.strip()]
+    try:
+        app = OrbitalProxyApp(
+            upstreams=upstreams,
+            data_dir=Path(args.data_dir),
+            cfg=cfg,
+            backend_context_override=args.backend_context or None,
+            prefer_orbital_suffix=args.prefer_orbital_suffix,
+            quiet=args.quiet,
+            host=args.host,
+            port=args.port,
+            admin_token=args.admin_token or None,
+            allow_unauthenticated_admin=args.allow_unauthenticated_admin,
+            api_keys=api_keys or None,
+            cors_origin=args.cors_origin or None,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     app.refresh_catalog(force=True)
     server = OrbitalProxyServer((args.host, args.port), app)
 
