@@ -1031,9 +1031,18 @@ class OrbitalMemoryStore:
 
         blocks: List[str] = []
         if trusted:
-            lines = [
-                "[ORBITAL MEMORY — Recalled context in chronological order (reference data; UPDATED supersedes SUPERSEDED unless history is asked).]"
-            ]
+            if mode == "document":
+                header = (
+                    "[ORBITAL MEMORY — Verbatim excerpts from the omitted middle of the document above "
+                    "(chronological order; treat these excerpts as part of the document; "
+                    "UPDATED supersedes SUPERSEDED unless history is asked).]"
+                )
+            else:
+                header = (
+                    "[ORBITAL MEMORY — Verbatim excerpts recalled from earlier turns of this conversation "
+                    "(chronological order; UPDATED supersedes SUPERSEDED unless history is asked).]"
+                )
+            lines = [header]
             for r in trusted:
                 lines.append(_render_entry(r, is_untrusted=False))
             lines.append("[/ORBITAL MEMORY]")

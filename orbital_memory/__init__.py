@@ -22,4 +22,4 @@ __all__ = [
     "estimate_messages_tokens",
     "estimate_tokens",
 ]
-__version__ = "0.2.1"
+__version__ = "0.2.2"
