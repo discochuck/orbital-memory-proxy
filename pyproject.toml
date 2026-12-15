@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orbital-memory-proxy"
+version = "0.1.0"
+description = "Zero-dependency adaptive Orbital Memory & Recall OpenAI-compatible proxy inspired by Semantic Gravity Fields (arXiv:2612.17084)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+orbital-memory-proxy = "orbital_memory.proxy:main"
+
+[tool.setuptools.packages.find]
+include = ["orbital_memory*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
