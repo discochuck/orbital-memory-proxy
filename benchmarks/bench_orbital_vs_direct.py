@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Head-to-head benchmark: Orbital Memory Proxy vs Direct pass-through.
+"""Head-to-head synthetic benchmark: Orbital Memory Proxy vs Direct pass-through.
+
+Note: This script reproduces the synthetic RULER-style / multi-turn / incident-log
+fixtures used in the earlier v0.1 live Qwen4 benchmark. For realistic non-repetitive
+corpora with a BM25 baseline and paraphrased queries, use `benchmarks/bench_retrieval.py`.
 
 Runs matched arms through any running `orbital-memory-proxy` instance:
   - direct:  `direct/<model>`  (X-Orbital-Mode: off)
@@ -212,11 +216,11 @@ def build_ruler_tasks(target_tokens: int) -> List[Dict[str, Any]]:
     doc = make_haystack(
         rng,
         target_tokens,
-        [(0.37, f"Important record: The special reference number for {key} is: {val}.")],
+        [(0.37, f"Important record: The special magic number for {key} is: {val}.")],
     )
     tasks.append({
         "task": "niah_single",
-        "prompt": f"{doc}\n\nQuestion: What is the special reference number for {key} mentioned in the text? Reply with ONLY the number.",
+        "prompt": f"{doc}\n\nQuestion: What is the special magic number for {key} mentioned in the text? Reply with ONLY the number.",
         "expected": [val],
         "mode": "all",
     })
@@ -227,13 +231,13 @@ def build_ruler_tasks(target_tokens: int) -> List[Dict[str, Any]]:
     vals = [str(rng.randint(100000, 999999)) for _ in range(12)]
     target_idx = 5
     inserts = [
-        (0.06 + 0.075 * i, f"Key registry entry: One of the reference numbers for {keys[i]} is: {vals[i]}.")
+        (0.06 + 0.075 * i, f"Key registry entry: One of the magic numbers for {keys[i]} is: {vals[i]}.")
         for i in range(12)
     ]
     doc = make_haystack(rng, target_tokens, inserts)
     tasks.append({
         "task": "niah_multikey",
-        "prompt": f"{doc}\n\nQuestion: What is the reference number for {keys[target_idx]}? Reply with ONLY the number.",
+        "prompt": f"{doc}\n\nQuestion: What is the magic number for {keys[target_idx]}? Reply with ONLY the number.",
         "expected": [vals[target_idx]],
         "mode": "all",
     })
@@ -243,15 +247,15 @@ def build_ruler_tasks(target_tokens: int) -> List[Dict[str, Any]]:
     key = rng.choice(CODEWORDS)
     vals = [str(rng.randint(10000, 99999)) for _ in range(4)]
     inserts = [
-        (0.14, f"Registry note A: One of the reference numbers for {key} is: {vals[0]}."),
-        (0.36, f"Registry note B: Another reference number for {key} is: {vals[1]}."),
-        (0.58, f"Registry note C: One of the reference numbers for {key} is: {vals[2]}."),
-        (0.81, f"Registry note D: An additional reference number for {key} is: {vals[3]}."),
+        (0.14, f"Registry note A: One of the magic numbers for {key} is: {vals[0]}."),
+        (0.36, f"Registry note B: One of the magic numbers for {key} is: {vals[1]}."),
+        (0.58, f"Registry note C: One of the magic numbers for {key} is: {vals[2]}."),
+        (0.81, f"Registry note D: One of the magic numbers for {key} is: {vals[3]}."),
     ]
     doc = make_haystack(rng, target_tokens, inserts)
     tasks.append({
         "task": "niah_multivalue",
-        "prompt": f"{doc}\n\nQuestion: List ALL four reference numbers for {key} mentioned in the text, separated by commas. Reply with ONLY the numbers.",
+        "prompt": f"{doc}\n\nQuestion: List ALL four magic numbers for {key} mentioned in the text, separated by commas. Reply with ONLY the numbers.",
         "expected": vals,
         "mode": "fraction",
     })

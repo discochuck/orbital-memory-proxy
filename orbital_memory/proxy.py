@@ -25,6 +25,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import sys
 import threading
 import time
@@ -33,7 +34,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from orbital_memory.engine import OrbitalConfig, OrbitalSessionManager, message_char_len
+from orbital_memory.dense import EmbeddingClient
+from orbital_memory.sessions import OrbitalSessionManager
+from orbital_memory.store import OrbitalConfig
+from orbital_memory.text import message_char_len
+from orbital_memory.tokens import TokenCounter
 
 
 @dataclass
@@ -123,6 +128,10 @@ class OrbitalProxyApp:
         allow_unauthenticated_admin: bool = False,
         api_keys: Optional[Sequence[str]] = None,
         cors_origin: Optional[str] = None,
+        max_request_bytes: int = 16 * 1024 * 1024,
+        request_timeout: float = 30.0,
+        use_backend_tokenizer: bool = True,
+        embedding_client: Optional[EmbeddingClient] = None,
     ):
         if allow_unauthenticated_admin and not is_loopback_host(host):
             raise ValueError(
@@ -144,8 +153,19 @@ class OrbitalProxyApp:
         self.allow_unauthenticated_admin = bool(allow_unauthenticated_admin)
         self.api_keys: Tuple[str, ...] = tuple(k.strip() for k in (api_keys or ()) if k and k.strip())
         self.cors_origin = cors_origin.strip() if cors_origin and cors_origin.strip() else None
+        self.max_request_bytes = max(0, int(max_request_bytes))
+        self.request_timeout = max(1.0, float(request_timeout))
+        self.use_backend_tokenizer = bool(use_backend_tokenizer)
+        self.embedding_client = embedding_client
 
-        self.sessions = OrbitalSessionManager(self.data_dir, self.cfg)
+        self.sessions = OrbitalSessionManager(
+            self.data_dir,
+            self.cfg,
+            embedding_client=self.embedding_client,
+        )
+
+        self._tok_lock = threading.Lock()
+        self._token_counters: Dict[str, TokenCounter] = {}
 
         self._catalog_lock = threading.Lock()
         self._catalog_ts = 0.0
@@ -166,6 +186,18 @@ class OrbitalProxyApp:
 
     def close(self) -> None:
         self.sessions.close_all()
+
+    def get_token_counter(self, upstream_base: str) -> TokenCounter:
+        base = upstream_base.rstrip("/")
+        with self._tok_lock:
+            counter = self._token_counters.get(base)
+            if counter is None:
+                counter = TokenCounter(
+                    ascii_chars_per_token=self.cfg.chars_per_token,
+                    tokenize_base_url=base if self.use_backend_tokenizer else None,
+                )
+                self._token_counters[base] = counter
+            return counter
 
     def _probe_llama_props_ctx(self, base_url: str) -> Optional[int]:
         """Best-effort probe of llama-server /props endpoint for active n_ctx."""
@@ -311,6 +343,13 @@ class OrbitalProxyApp:
                 "prefer_orbital_suffix": self.prefer_orbital_suffix,
                 "admin_endpoints_enabled": bool(self.admin_token or self.allow_unauthenticated_admin),
                 "api_key_required": bool(self.api_keys),
+                "max_request_bytes": self.max_request_bytes,
+                "request_timeout_s": self.request_timeout,
+                "use_backend_tokenizer": self.use_backend_tokenizer,
+                "dense_embeddings_enabled": self.embedding_client is not None,
+                "recall_exclude_roles": list(self.cfg.recall_exclude_roles),
+                "session_ttl_seconds": self.cfg.session_ttl_seconds,
+                "max_disk_mb": self.cfg.max_disk_mb,
             },
             "telemetry": {
                 **st,
@@ -454,14 +493,39 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
             self.end_headers()
             self.wfile.write(body)
 
-        def _read_json_body(self) -> Optional[Dict[str, Any]]:
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            raw = self.rfile.read(length) if length > 0 else b"{}"
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.settimeout(app.request_timeout)
+            except OSError:
+                pass
+
+        def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[int, str]]]:
+            raw_len = self.headers.get("Content-Length", "0") or "0"
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return None, (400, "Invalid Content-Length header")
+            if length < 0:
+                return None, (400, "Invalid negative Content-Length header")
+            if app.max_request_bytes > 0 and length > app.max_request_bytes:
+                self.close_connection = True
+                return None, (413, f"Payload too large ({length} bytes > limit {app.max_request_bytes} bytes)")
+            try:
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+            except (socket.timeout, TimeoutError):
+                self.close_connection = True
+                return None, (408, "Request body read timed out")
+            except OSError as exc:
+                self.close_connection = True
+                return None, (400, f"Failed to read request body: {exc}")
             try:
                 parsed = json.loads(raw.decode("utf-8"))
-                return parsed if isinstance(parsed, dict) else None
+                if not isinstance(parsed, dict):
+                    return None, (400, "JSON body must be an object")
+                return parsed, None
             except Exception:
-                return None
+                return None, (400, "Invalid JSON body")
 
         def do_OPTIONS(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
@@ -530,16 +594,19 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                 if not sid:
                     self._send_json(400, {"error": "Missing ?session=<id>"}, allow_cors=False)
                     return
-                store = app.sessions.get_store(sid)
-                stats = store.storage_stats()
-                if q:
-                    recs = store.select(q)
-                else:
-                    with store.lock:
-                        rows = store.conn.execute(
-                            "SELECT rec_id FROM records ORDER BY rec_id DESC LIMIT 25"
-                        ).fetchall()
-                    recs = [store.fetch_record(r[0]) for r in reversed(rows)]
+                if not app.sessions.store_exists(sid):
+                    self._send_json(404, {"error": f"Session not found: {sid}"}, allow_cors=False)
+                    return
+                with app.sessions.borrow_store(sid) as store:
+                    stats = store.storage_stats()
+                    if q:
+                        recs = store.select(q)
+                    else:
+                        with store.lock:
+                            rows = store.conn.execute(
+                                "SELECT rec_id FROM records ORDER BY rec_id DESC LIMIT 25"
+                            ).fetchall()
+                        recs = [store.fetch_record(r[0]) for r in reversed(rows)]
                 self._send_json(200, {
                     "session_id": sid,
                     "stats": stats,
@@ -571,7 +638,11 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                     code, msg = err  # type: ignore[misc]
                     self._send_json(code, {"error": msg}, allow_cors=False)
                     return
-                body = self._read_json_body() or {}
+                body, body_err = self._read_json_body()
+                if body_err is not None:
+                    self._send_json(body_err[0], {"error": body_err[1]}, allow_cors=False)
+                    return
+                body = body or {}
                 res = app.sessions.reset_session(
                     session_id=body.get("session") or body.get("session_id"),
                     reset_all=bool(body.get("all", False)),
@@ -591,9 +662,10 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
             self._handle_generic_post(path)
 
         def _handle_generic_post(self, path: str) -> None:
-            body = self._read_json_body()
-            if body is None:
-                self._send_json(400, {"error": "Invalid JSON body"})
+            body, body_err = self._read_json_body()
+            if body_err is not None or body is None:
+                code, msg = body_err or (400, "Invalid JSON body")
+                self._send_json(code, {"error": msg})
                 return
             req_model = str(body.get("model", ""))
             upstream_base, up_model, _, _ = app.resolve_model(req_model)
@@ -616,9 +688,10 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                 return None
 
         def _handle_chat_completions(self, caller_namespace: Optional[str] = None) -> None:
-            body = self._read_json_body()
-            if body is None:
-                self._send_json(400, {"error": "Invalid JSON body"})
+            body, body_err = self._read_json_body()
+            if body_err is not None or body is None:
+                code, msg = body_err or (400, "Invalid JSON body")
+                self._send_json(code, {"error": msg})
                 return
 
             req_model = str(body.get("model", ""))
@@ -667,6 +740,7 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                 }
                 rewritten_msgs = messages
             else:
+                token_counter = app.get_token_counter(upstream_base)
                 rewritten_msgs, orbital_meta = app.sessions.rewrite_chat_messages(
                     messages,
                     session_id=session_id,
@@ -677,6 +751,8 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                     backend_context_tokens=backend_ctx,
                     requested_max_tokens=req_max_tokens,
                     namespace=caller_namespace,
+                    token_counter=token_counter,
+                    model=up_model,
                 )
 
             orbital_meta["backend_model"] = up_model
@@ -719,6 +795,8 @@ def make_handler_class(app: OrbitalProxyApp) -> type[http.server.BaseHTTPRequest
                 hdrs["X-Orbital-Est-Orig-Tokens"] = str(meta["estimated_original_tokens"])
             if meta.get("estimated_sent_tokens") is not None:
                 hdrs["X-Orbital-Est-Sent-Tokens"] = str(meta["estimated_sent_tokens"])
+            if meta.get("tokenizer_mode"):
+                hdrs["X-Orbital-Tokenizer"] = str(meta["tokenizer_mode"])
             if meta.get("session_id"):
                 hdrs["X-Orbital-Session"] = str(meta["session_id"])
             if "recalled_count" in meta:
@@ -869,6 +947,68 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-recall-chars", type=int, default=int(os.environ.get("ORBITAL_MAX_RECALL_CHARS", "2600")))
     p.add_argument("--keep-recent", type=int, default=int(os.environ.get("ORBITAL_KEEP_RECENT", "6")))
     p.add_argument(
+        "--recall-exclude-roles",
+        default=os.environ.get("ORBITAL_RECALL_EXCLUDE_ROLES", ""),
+        help="Comma-separated roles excluded from Orbital recall (e.g. 'tool' to never recall tool outputs)",
+    )
+    p.add_argument(
+        "--session-ttl-hours",
+        type=float,
+        default=float(os.environ.get("ORBITAL_SESSION_TTL_HOURS", "24")),
+        help="Expire idle SQLite sessions after N hours (0 disables expiry; default: 24)",
+    )
+    p.add_argument(
+        "--max-disk-mb",
+        type=float,
+        default=float(os.environ.get("ORBITAL_MAX_DISK_MB", "256")),
+        help="Max total SQLite disk usage in MiB before evicting oldest idle sessions (0 disables; default: 256)",
+    )
+    p.add_argument(
+        "--max-request-bytes",
+        type=int,
+        default=int(os.environ.get("ORBITAL_MAX_REQUEST_BYTES", str(16 * 1024 * 1024))),
+        help="Maximum incoming HTTP request body size in bytes (0 disables; default: 16777216)",
+    )
+    p.add_argument(
+        "--request-timeout",
+        type=float,
+        default=float(os.environ.get("ORBITAL_REQUEST_TIMEOUT", "30")),
+        help="Socket read timeout in seconds for incoming client requests (default: 30)",
+    )
+    p.add_argument(
+        "--no-backend-tokenizer",
+        action="store_true",
+        default=os.environ.get("ORBITAL_USE_BACKEND_TOKENIZER", "1").lower() in ("0", "false", "no"),
+        help="Disable exact backend /tokenize probing and always use the script-aware heuristic",
+    )
+    p.add_argument(
+        "--embedding-url",
+        default=os.environ.get("ORBITAL_EMBEDDING_URL", ""),
+        help="Optional OpenAI-compatible /v1/embeddings server URL for semantic paraphrase fallback",
+    )
+    p.add_argument(
+        "--embedding-model",
+        default=os.environ.get("ORBITAL_EMBEDDING_MODEL", ""),
+        help="Optional model name sent to --embedding-url",
+    )
+    p.add_argument(
+        "--embedding-api-key",
+        default=os.environ.get("ORBITAL_EMBEDDING_API_KEY", ""),
+        help="Optional Bearer token for --embedding-url",
+    )
+    p.add_argument(
+        "--dense-min-score",
+        type=float,
+        default=float(os.environ.get("ORBITAL_DENSE_MIN_SCORE", "0.52")),
+        help="Minimum cosine similarity for optional dense semantic recall (default: 0.52)",
+    )
+    p.add_argument(
+        "--dense-top-k",
+        type=int,
+        default=int(os.environ.get("ORBITAL_DENSE_TOP_K", "4")),
+        help="Maximum dense semantic chunks merged into recall (default: 4)",
+    )
+    p.add_argument(
         "--admin-token",
         default=os.environ.get("ORBITAL_ADMIN_TOKEN", ""),
         help="Secret token required for /v1/orbital/sessions, /inspect, /reset, and full /status",
@@ -915,6 +1055,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             raw_upstreams = ["default=http://127.0.0.1:8080"]
 
     upstreams = parse_upstreams(raw_upstreams)
+    exclude_roles = tuple(r.strip().lower() for r in (args.recall_exclude_roles or "").split(",") if r.strip())
     cfg = OrbitalConfig(
         default_backend_context_tokens=args.fallback_context,
         output_reserve_tokens=args.output_reserve,
@@ -923,6 +1064,20 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         max_recall_records=args.max_recall,
         max_recall_chars=args.max_recall_chars,
         keep_recent_messages=args.keep_recent,
+        recall_exclude_roles=exclude_roles,
+        session_ttl_seconds=max(0.0, float(args.session_ttl_hours) * 3600.0),
+        max_disk_mb=max(0.0, float(args.max_disk_mb)),
+        dense_min_score=float(args.dense_min_score),
+        dense_top_k=max(1, int(args.dense_top_k)),
+    )
+    embedding_client = (
+        EmbeddingClient(
+            base_url=args.embedding_url,
+            model=args.embedding_model,
+            api_key=args.embedding_api_key or None,
+        )
+        if args.embedding_url and args.embedding_url.strip()
+        else None
     )
     api_keys = [k.strip() for k in (args.api_key or "").split(",") if k.strip()]
     try:
@@ -939,6 +1094,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             allow_unauthenticated_admin=args.allow_unauthenticated_admin,
             api_keys=api_keys or None,
             cors_origin=args.cors_origin or None,
+            max_request_bytes=args.max_request_bytes,
+            request_timeout=args.request_timeout,
+            use_backend_tokenizer=not args.no_backend_tokenizer,
+            embedding_client=embedding_client,
         )
     except ValueError as exc:
         parser.error(str(exc))
