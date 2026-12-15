@@ -18,8 +18,8 @@ import urllib.request
 
 from orbital_memory.dense import EmbeddingClient
 from orbital_memory.sessions import OrbitalSessionManager
-from orbital_memory.store import OrbitalConfig
-from orbital_memory.text import sanitize_recall_text, truncate_preserving_ends
+from orbital_memory.store import OrbitalConfig, OrbitalMemoryStore
+from orbital_memory.text import sanitize_recall_text, split_long_document_message, truncate_preserving_ends
 from orbital_memory.tokens import TokenCounter, heuristic_tokens
 from orbital_memory.proxy import OrbitalProxyApp, OrbitalProxyServer, UpstreamSpec
 
@@ -413,3 +413,192 @@ def test_proxy_413_payload_limit_408_timeout_and_404_missing_session_inspect(tmp
         app.close()
         up_srv.shutdown()
         up_srv.server_close()
+
+
+def test_split_long_doc_middle_is_invariant_to_question_length() -> None:
+    """Varying follow-up question lengths must not shift `middle` and bust doc caches."""
+    body = "\n".join(
+        f"Paragraph {i}: routine archive entry with value_code=VAL-{i:04d} and checksum={i * 17}."
+        for i in range(180)
+    )
+    # Trailing question (short vs very long)
+    _, mid_short, tail_short, q_short = split_long_document_message(
+        f"{body}\n\nQuestion: What is VAL-0042?",
+        anchor_chars=500,
+        tail_chars=900,
+    )
+    _, mid_long, tail_long, q_long = split_long_document_message(
+        f"{body}\n\nQuestion: Could you please carefully check the archive and tell me which checksum corresponds to VAL-0042 in the middle section?",
+        anchor_chars=500,
+        tail_chars=900,
+    )
+    assert mid_short == mid_long
+    assert "What is VAL-0042?" in tail_short and "VAL-0042" in q_short
+    assert "carefully check" in tail_long and "VAL-0042" in q_long
+
+    # Question-first layout (short vs long)
+    a_short, mid_qf_short, _, qf_short = split_long_document_message(
+        f"What is VAL-0042?\n\n{body}",
+        anchor_chars=500,
+        tail_chars=900,
+    )
+    a_long, mid_qf_long, _, qf_long = split_long_document_message(
+        f"Could you please carefully check the archive below and tell me the exact checksum for VAL-0042?\n\n{body}",
+        anchor_chars=500,
+        tail_chars=900,
+    )
+    assert mid_qf_short == mid_qf_long
+    assert "What is VAL-0042?" in a_short and "VAL-0042" in qf_short
+    assert "carefully check" in a_long and "VAL-0042" in qf_long
+
+
+def test_hybrid_follow_up_questions_do_not_reembed_document(tmp_path: Path) -> None:
+    """Follow-up queries with varying question lengths must hit the dense cache with 0 doc re-embeds."""
+    from array import array
+
+    embed_calls: List[int] = []
+
+    class CountingEmbedClient(EmbeddingClient):
+        def __init__(self) -> None:
+            super().__init__(base_url="http://127.0.0.1:1")
+
+        def embed(self, texts):
+            embed_calls.append(len(texts))
+            return [array("f", [1.0, 0.0, 0.0, 0.0]) for _ in texts]
+
+    body = "\n".join(
+        f"Log line {i}: worker shard-{i % 7} processed batch_id=B-{i:04d} without error."
+        for i in range(240)
+    )
+    mgr = OrbitalSessionManager(
+        tmp_path,
+        OrbitalConfig(single_doc_trigger_tokens=500, dense_min_score=0.5),
+        embedding_client=CountingEmbedClient(),
+    )
+    try:
+        # Q1 (cold): embeds doc chunks + 1 query vector
+        _, m1 = mgr.rewrite_chat_messages(
+            [{"role": "user", "content": f"{body}\n\nQuestion: Which worker handled B-0080?"}],
+            session_id="same-doc-session",
+        )
+        assert m1["active"] is True
+        assert m1["mode"] == "single_document"
+        q1_total_embedded = sum(embed_calls)
+        assert q1_total_embedded > 5
+
+        # Q2 (different question length): should ONLY embed the 1 query vector (0 doc chunks!)
+        embed_calls.clear()
+        _, m2 = mgr.rewrite_chat_messages(
+            [
+                {
+                    "role": "user",
+                    "content": (
+                        f"{body}\n\nQuestion: Please tell me with complete precision which worker "
+                        "processed batch_id B-0120 in the middle of this log?"
+                    ),
+                }
+            ],
+            session_id="same-doc-session",
+        )
+        assert m2["active"] is True
+        assert m2["records_ingested"] == 0
+        # At most 1 vector embedded (the query itself) — never the whole document again
+        assert sum(embed_calls) <= 1
+    finally:
+        mgr.close_all()
+
+
+def test_dense_chunk_content_dedup_persists_across_reopen(tmp_path: Path) -> None:
+    """Identical dense chunks must not be re-embedded across re-ingestions or DB reopen."""
+    from array import array
+
+    embedded_texts: List[str] = []
+
+    class RecordingEmbedClient(EmbeddingClient):
+        def __init__(self) -> None:
+            super().__init__(base_url="http://127.0.0.1:1")
+
+        def embed(self, texts):
+            embedded_texts.extend(texts)
+            return [array("f", [1.0, 0.0, 0.0, 0.0]) for _ in texts]
+
+    db = tmp_path / "dedup.sqlite"
+    text = "\n".join(f"Section {i}: telemetry metric alpha_{i} stayed nominal." for i in range(40))
+    client = RecordingEmbedClient()
+
+    s1 = OrbitalMemoryStore(OrbitalConfig(), db, embedding_client=client)
+    s1.ingest_text(text, turn_idx=0, role="user", turn_key="k1")
+    first_count = len(embedded_texts)
+    assert first_count >= 2
+    # Different turn_key with same text must not re-embed any chunk
+    s1.ingest_text(text, turn_idx=1, role="user", turn_key="k2")
+    assert len(embedded_texts) == first_count
+    s1.close()
+
+    # Reopen DB from disk: seen_dense_hashes must reload and still skip already-embedded chunks
+    s2 = OrbitalMemoryStore(OrbitalConfig(), db, embedding_client=client)
+    s2.ingest_text(text, turn_idx=2, role="user", turn_key="k3")
+    assert len(embedded_texts) == first_count
+    s2.close()
+
+
+def test_multiturn_after_huge_single_doc_stays_compressed_and_reuses_index(tmp_path: Path) -> None:
+    """Turn 2 after a Turn-1 single_document paste inside a large backend must stay compressed."""
+    from array import array
+
+    embed_calls: List[int] = []
+
+    class CountingEmbedClient(EmbeddingClient):
+        def __init__(self) -> None:
+            super().__init__(base_url="http://127.0.0.1:1")
+
+        def embed(self, texts):
+            embed_calls.append(len(texts))
+            return [array("f", [1.0, 0.0, 0.0, 0.0]) for _ in texts]
+
+    body = "\n".join(
+        f"# module_{i}.py: helper routine for pipeline stage {i} with parameter p_{i}={i * 3}"
+        for i in range(420)
+    )
+    turn1_doc = f"{body}\n# CONFIG: shard_owner=Elena Novak\n{body}\n\nQuestion: Who is shard_owner?"
+
+    # Large 80K backend context where 20K total is well below 80K * 0.65 = 52K
+    mgr = OrbitalSessionManager(
+        tmp_path,
+        OrbitalConfig(default_backend_context_tokens=81920, single_doc_trigger_tokens=2000),
+        embedding_client=CountingEmbedClient(),
+    )
+    try:
+        # Turn 1: single huge doc compresses cleanly
+        out1, meta1 = mgr.rewrite_chat_messages(
+            [{"role": "system", "content": "Be concise."}, {"role": "user", "content": turn1_doc}],
+            session_id="incident-s4",
+            backend_context_tokens=81920,
+        )
+        assert meta1["active"] is True
+        assert meta1["mode"] == "single_document"
+        t1_embeds = sum(embed_calls)
+        assert t1_embeds > 10
+
+        # Turn 2: follow-up turn must NOT flip back to within_native_budget (full 20K passthrough),
+        # and must reuse Turn 1's indexed middle rather than re-embedding the whole doc.
+        embed_calls.clear()
+        msgs_t2 = [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": turn1_doc},
+            {"role": "assistant", "content": "Elena Novak."},
+            {"role": "user", "content": "Update: hotfix #904 set checkout_timeout_ms=45000. Confirm it."},
+        ]
+        out2, meta2 = mgr.rewrite_chat_messages(
+            msgs_t2,
+            session_id="incident-s4",
+            backend_context_tokens=81920,
+        )
+        assert meta2["active"] is True
+        assert meta2["mode"] == "multiturn"
+        assert meta2["sent_chars"] < len(turn1_doc) // 4
+        # Only anchor + tail edge chunks + query vector embedded (far fewer than full doc)
+        assert sum(embed_calls) <= 5
+        assert any("45000" in str(m.get("content", "")) for m in out2)
+    finally:
+        mgr.close_all()

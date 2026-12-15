@@ -203,6 +203,7 @@ class OrbitalMemoryStore:
 
         # Optional dense passage vectors: chunk_id -> (true_pos, turn_idx, role, text, vector)
         self.dense_chunks: Dict[int, Tuple[int, int, str, str, array]] = {}
+        self.seen_dense_hashes: Set[bytes] = set()
 
         # Online corpus-adaptive statistical surprisal model
         self.ic_counts: Counter[str] = Counter({w: 25 for w in COMMON_PRIOR})
@@ -253,6 +254,7 @@ class OrbitalMemoryStore:
         ).fetchall()
         for cid, text, tpos, tidx, role, blob in drows:
             self.dense_chunks[cid] = (tpos, tidx, role, text, unpack(bytes(blob)))
+            self.seen_dense_hashes.add(hashlib.blake2b(text.encode("utf-8", "ignore"), digest_size=12).digest())
 
         meta_rows = dict(self.conn.execute("SELECT k, v FROM meta").fetchall())
         if "ingested_turn_keys" in meta_rows:
@@ -287,6 +289,17 @@ class OrbitalMemoryStore:
             )
             self.conn.commit()
 
+    def mark_turn_key_ingested(self, turn_key: str) -> None:
+        with self.lock:
+            if turn_key in self.ingested_turn_keys:
+                return
+            self.ingested_turn_keys.add(turn_key)
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+                ("ingested_turn_keys", json.dumps(sorted(self.ingested_turn_keys))),
+            )
+            self.conn.commit()
+
     def close(self) -> None:
         with self.lock:
             if not self._closed:
@@ -311,6 +324,7 @@ class OrbitalMemoryStore:
             self.ingested_turn_keys.clear()
             self.turn_fingerprints.clear()
             self.dense_chunks.clear()
+            self.seen_dense_hashes.clear()
             self.ic_counts = Counter({w: 25 for w in COMMON_PRIOR})
             self.ic_total = 25 * len(COMMON_PRIOR)
             self.word_freq.clear()
@@ -462,11 +476,21 @@ class OrbitalMemoryStore:
         chunks = _chunk_text_for_dense(text, self.cfg.dense_chunk_chars, self.cfg.dense_chunk_overlap)
         if not chunks:
             return
+        new_chunks: List[Tuple[str, int, bytes]] = []
+        batch_seen: Set[bytes] = set()
+        for chunk_text, char_off in chunks:
+            chash = hashlib.blake2b(chunk_text.encode("utf-8", "ignore"), digest_size=12).digest()
+            if chash in self.seen_dense_hashes or chash in batch_seen:
+                continue
+            batch_seen.add(chash)
+            new_chunks.append((chunk_text, char_off, chash))
+        if not new_chunks:
+            return
         try:
-            vecs = self.embedding_client.embed([c[0] for c in chunks])
+            vecs = self.embedding_client.embed([c[0] for c in new_chunks])
         except EmbeddingError:
             return
-        for (chunk_text, char_off), vec in zip(chunks, vecs):
+        for (chunk_text, char_off, chash), vec in zip(new_chunks, vecs):
             tpos = base_pos + max(char_off >> 2, 0)
             cur = self.conn.execute(
                 "INSERT INTO dense_chunks (text, true_pos, turn_idx, role, embedding) VALUES (?, ?, ?, ?, ?)",
@@ -474,6 +498,7 @@ class OrbitalMemoryStore:
             )
             cid = int(cur.lastrowid)
             self.dense_chunks[cid] = (tpos, int(turn_idx), role, chunk_text, vec)
+            self.seen_dense_hashes.add(chash)
 
     def ingest_text(
         self,

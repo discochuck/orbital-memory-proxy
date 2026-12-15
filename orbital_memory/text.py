@@ -402,6 +402,9 @@ def split_long_document_message(
 
     Detects questions placed at EITHER the beginning (question-first layout) OR the
     end (document-then-question layout), keeping the question in the preserved edge.
+    The `middle` split boundaries are anchored to the document body (excluding the
+    leading/trailing question) so follow-up queries with varying question lengths
+    produce an identical `middle` hash and hit the SQLite/embedding cache cleanly.
     """
     n = len(text)
     if n <= anchor_chars + tail_chars + 200:
@@ -411,20 +414,58 @@ def split_long_document_message(
             return "", text, "", head_q
         return "", text, "", tail_q or text[-1200:]
 
-    # Check if a question appears at the top and extend anchor cleanly past it if needed
-    probe_head = text[: min(n, max(anchor_chars, 1200))]
+    probe_head_len = min(n, max(anchor_chars, 1200))
+    probe_head = text[:probe_head_len]
     head_q, head_has_q = _extract_edge_question(probe_head, from_end=False)
-    eff_anchor = anchor_chars
-    if head_has_q and len(head_q) > eff_anchor:
-        eff_anchor = min(len(head_q) + 80, max(anchor_chars, 1200))
 
-    a_end = min(n, eff_anchor)
+    probe_tail_start = max(0, n - max(tail_chars, 1200))
+    probe_tail = text[probe_tail_start:]
+    tail_q, tail_has_q = _extract_edge_question(probe_tail, from_end=True)
+
+    # Anchor leading boundary to the body start when a question-first prefix is present
+    doc_start = 0
+    if head_has_q and not tail_has_q and head_q:
+        hq_idx = text.find(head_q, 0, probe_head_len)
+        if hq_idx != -1:
+            cand_start = hq_idx + len(head_q)
+            while cand_start < n and text[cand_start] in " \t\r\n":
+                cand_start += 1
+            if cand_start < n - tail_chars - 200:
+                doc_start = cand_start
+
+    if doc_start > 0:
+        doc_anchor_budget = max(160, anchor_chars - 160)
+        a_end = min(n, doc_start + doc_anchor_budget)
+    else:
+        eff_anchor = anchor_chars
+        if head_has_q and len(head_q) > eff_anchor:
+            eff_anchor = min(len(head_q) + 80, max(anchor_chars, 1200))
+        a_end = min(n, eff_anchor)
+
     nl = text.find("\n", a_end, min(a_end + 240, n))
     if nl != -1:
         a_end = nl + 1
 
-    t_start = max(a_end, n - tail_chars)
-    nl2 = text.rfind("\n", max(a_end, t_start - 300), t_start + 200)
+    # Anchor closing boundary to the body end (before any trailing question) so varying
+    # question lengths on the same document never shift the `middle` slice or bust caches.
+    doc_end = n
+    if tail_has_q and tail_q:
+        tq_idx = text.rfind(tail_q, probe_tail_start, n)
+        if tq_idx != -1:
+            cand_end = tq_idx
+            while cand_end > a_end and text[cand_end - 1] in " \t\r\n":
+                cand_end -= 1
+            if cand_end > a_end + 200:
+                doc_end = cand_end
+
+    if doc_end < n:
+        doc_tail_budget = max(160, tail_chars - 240)
+        t_start = max(a_end, doc_end - doc_tail_budget)
+        nl2 = text.rfind("\n", max(a_end, t_start - 300), min(doc_end, t_start + 200))
+    else:
+        t_start = max(a_end, n - tail_chars)
+        nl2 = text.rfind("\n", max(a_end, t_start - 300), min(n, t_start + 200))
+
     if nl2 != -1 and nl2 > a_end:
         t_start = nl2 + 1
 
@@ -432,16 +473,16 @@ def split_long_document_message(
     middle = text[a_end:t_start].strip()
     tail = text[t_start:].strip()
 
-    tail_q, tail_has_q = _extract_edge_question(tail, from_end=True)
-    anchor_q, anchor_has_q = _extract_edge_question(anchor, from_end=False)
+    tail_q2, tail_has_q2 = _extract_edge_question(tail, from_end=True)
+    anchor_q2, anchor_has_q2 = _extract_edge_question(anchor, from_end=False)
 
-    if anchor_has_q and not tail_has_q:
-        query_hint = anchor_q
-    elif tail_has_q and not anchor_has_q:
-        query_hint = tail_q
-    elif anchor_has_q and tail_has_q:
-        query_hint = f"{anchor_q}\n{tail_q}"
+    if anchor_has_q2 and not tail_has_q2:
+        query_hint = anchor_q2
+    elif tail_has_q2 and not anchor_has_q2:
+        query_hint = tail_q2
+    elif anchor_has_q2 and tail_has_q2:
+        query_hint = f"{anchor_q2}\n{tail_q2}"
     else:
-        query_hint = tail_q or tail[-800:]
+        query_hint = tail_q2 or tail[-800:]
 
     return anchor, middle, tail, query_hint

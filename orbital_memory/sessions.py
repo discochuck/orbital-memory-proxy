@@ -617,6 +617,33 @@ class OrbitalSessionManager:
                     role = msg.get("role", "user")
                     th = hashlib.blake2b(txt.encode("utf-8", "ignore"), digest_size=12).hexdigest()
                     tkey = f"turn:{tidx}:{role}:{th}"
+                    # If Turn 1 already indexed this huge message's middle via single_document mode,
+                    # reuse that index instead of re-ingesting/re-embedding the entire body.
+                    if (
+                        not is_agentic
+                        and tkey not in store.ingested_turn_keys
+                        and counter.estimate(txt) > single_doc_thresh_tokens
+                    ):
+                        doc_char_budget = int(max(256, effective_input_budget - sys_tokens - 32) * cpt)
+                        anchor_c = min(self.cfg.anchor_chars, max(200, doc_char_budget // 6))
+                        tail_c = min(self.cfg.tail_chars, max(320, doc_char_budget // 3))
+                        anchor, middle, tail, _ = split_long_document_message(
+                            txt, anchor_chars=anchor_c, tail_chars=tail_c
+                        )
+                        mid_tkey = f"doc:{tidx}:{hashlib.blake2b(middle.encode('utf-8', 'ignore'), digest_size=12).hexdigest()}"
+                        if mid_tkey in store.ingested_turn_keys:
+                            if anchor:
+                                added += store.ingest_text(
+                                    anchor, turn_idx=tidx, role=role, turn_key=f"{tkey}:anchor"
+                                )
+                            if tail:
+                                added += store.ingest_text(
+                                    tail, turn_idx=tidx, role=role, turn_key=f"{tkey}:tail"
+                                )
+                            store.mark_turn_key_ingested(tkey)
+                            if tidx < len(convo_fps):
+                                store.record_turn_fingerprint(tidx, convo_fps[tidx])
+                            continue
                     added += store.ingest_text(txt, turn_idx=tidx, role=role, turn_key=tkey)
                     if tidx < len(convo_fps):
                         store.record_turn_fingerprint(tidx, convo_fps[tidx])
@@ -837,12 +864,15 @@ class OrbitalSessionManager:
             len(convo_msgs) <= 2
             and not any(m.get("role") == "tool" or bool(m.get("tool_calls")) for m in convo_msgs)
         )
-        has_huge_single_doc = is_single_doc_candidate and any(
+        has_oversized_msg = any(
             isinstance(m.get("content"), str) and counter.estimate(m["content"]) > single_doc_thresh_tokens
             for m in convo_msgs
         )
+        has_huge_single_doc = is_single_doc_candidate and has_oversized_msg
         needs_multiturn = not is_single_doc_candidate and (
-            est_orig_tokens > adaptive_trigger_tokens or est_orig_tokens > effective_input_budget
+            est_orig_tokens > adaptive_trigger_tokens
+            or est_orig_tokens > effective_input_budget
+            or (not is_agentic and has_oversized_msg)
         )
         exceeds_budget = est_orig_tokens > effective_input_budget
 
